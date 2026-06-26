@@ -24,7 +24,7 @@ var initCmd = &cobra.Command{
 	Long: `Generate an fs2.yaml for the current directory.
 
 Three modes:
-  auto (default)    Converts a docker-compose file if one is found, else writes a blank template.
+  auto (default)    Detects your stack, reads .env to find service dependencies, writes a ready-to-run config.
   --interactive     Guided Q&A to describe your project service by service.
   --from-compose    Convert a specific Docker Compose file at the given path.
 
@@ -95,10 +95,8 @@ func runInit(cmd *cobra.Command, args []string) error {
 
 func modeAuto(cwd string) (*project.Project, error) {
 	for _, name := range []string{
-		"docker-compose.yml",
-		"docker-compose.yaml",
-		"compose.yml",
-		"compose.yaml",
+		"docker-compose.yml", "docker-compose.yaml",
+		"compose.yml", "compose.yaml",
 	} {
 		path := filepath.Join(cwd, name)
 		if _, err := os.Stat(path); err == nil {
@@ -106,8 +104,57 @@ func modeAuto(cwd string) (*project.Project, error) {
 			return modeFromCompose(path)
 		}
 	}
-	fmt.Println("No docker-compose file found. Writing blank template.")
-	return blankTemplate(cwd), nil
+
+	apiSvc := detectAPIService(cwd)
+
+	switch {
+	case apiSvc.BuildPath != "" && apiSvc.Language != "":
+		fmt.Printf("Detected %s project with Dockerfile — api service will build from source on 'fs2 run'.\n", apiSvc.Language)
+	case apiSvc.BuildPath != "":
+		fmt.Println("Found Dockerfile — api service will build from source on 'fs2 run'.")
+	case apiSvc.Language != "":
+		fmt.Printf("Detected %s project — add a Dockerfile to enable build-from-source, or set image: to a pre-built image.\n", apiSvc.Language)
+	default:
+		fmt.Println("No recognized project type found. Wrote a starter template — edit fs2.yaml before running.")
+	}
+
+	// Read .env to auto-detect infrastructure dependencies.
+	envVars, _ := tryReadDotEnv(cwd)
+	addons, envRewrites := detectAddons(envVars, nil)
+
+	// Apply rewritten env vars to the api service so Docker-network hostnames work.
+	if len(envRewrites) > 0 {
+		if apiSvc.Environment == nil {
+			apiSvc.Environment = make(map[string]string)
+		}
+		for k, v := range envRewrites {
+			if _, already := apiSvc.Environment[k]; !already {
+				apiSvc.Environment[k] = v
+			}
+		}
+	}
+
+	// Wire depends_on for detected addons.
+	for _, addon := range addons {
+		apiSvc.DependsOn = append(apiSvc.DependsOn, addon.Name)
+		fmt.Printf("Detected %s connection in .env — adding %q service.\n", addonLabel(addon), addon.Name)
+	}
+
+	p := &project.Project{
+		Name:        filepath.Base(cwd),
+		Root:        cwd,
+		Environment: "development",
+		Services:    append([]project.Service{apiSvc}, addons...),
+	}
+	for _, addon := range addons {
+		for _, vm := range addon.Volumes {
+			isNamed := !strings.HasPrefix(vm.Name, ".") && !strings.HasPrefix(vm.Name, "/")
+			if isNamed && !hasVolume(p, vm.Name) {
+				p.Volumes = append(p.Volumes, project.Volume{Name: vm.Name})
+			}
+		}
+	}
+	return p, nil
 }
 
 func modeFromCompose(path string) (*project.Project, error) {
@@ -141,6 +188,9 @@ func modeInteractive(cwd string) (*project.Project, error) {
 		Environment: "development",
 	}
 
+	// Pre-detect addons from .env to use as smart defaults in the Addons section.
+	envVars, _ := tryReadDotEnv(cwd)
+
 	seenVols := map[string]bool{}
 
 	fmt.Println()
@@ -163,14 +213,22 @@ func modeInteractive(cwd string) (*project.Project, error) {
 
 	fmt.Println()
 	fmt.Println("── Addons ───────────────────────────────────────────────────────────────")
-	if !hasImage(p, "postgres") && askBool(sc, "Add PostgreSQL?", false) {
-		p.Services = append(p.Services, postgresAddon(name))
+	_, envHasPostgres := detectPostgres(envVars)
+	_, envHasRedis := detectRedis(envVars)
+
+	if !hasImage(p, "postgres") && askBool(sc, "Add PostgreSQL?", envHasPostgres) {
+		addon := postgresAddon(name)
+		p.Services = append(p.Services, addon)
 		if !seenVols["pgdata"] {
 			p.Volumes = append(p.Volumes, project.Volume{Name: "pgdata"})
 		}
+		// Rewrite any localhost:5432 in existing service env vars.
+		rewriteServiceEnvs(p, 5432, addon.Name)
 	}
-	if !hasImage(p, "redis") && askBool(sc, "Add Redis?", false) {
-		p.Services = append(p.Services, redisAddon())
+	if !hasImage(p, "redis") && askBool(sc, "Add Redis?", envHasRedis) {
+		addon := redisAddon()
+		p.Services = append(p.Services, addon)
+		rewriteServiceEnvs(p, 6379, addon.Name)
 	}
 
 	return p, nil
@@ -182,14 +240,15 @@ func buildService(sc *bufio.Scanner, name string) (project.Service, []string) {
 	svc := project.Service{Name: name}
 	var namedVols []string
 
-	srcType := ask(sc, "  Source [image/build]", "image")
+	fmt.Println("  How will this service run?")
+	fmt.Println("    image  — pull a pre-built image from a registry (e.g. nginx:alpine, postgres:17)")
+	fmt.Println("    build  — compile from a Dockerfile in this project directory")
+	srcType := ask(sc, "  [image/build]", "image")
+
 	if srcType == "build" {
-		svc.BuildPath = ask(sc, "  Build context path", "./"+name)
-		svc.Language = ask(sc, "  Language [go/node/python/...]", "")
-		fmt.Println("  Note: build-from-source support arrives in Phase 3.")
-		fmt.Println("  The service is saved to fs2.yaml but 'fs2 run' will error until then.")
+		svc.BuildPath = ask(sc, "  Dockerfile directory", ".")
 	} else {
-		svc.Image = ask(sc, "  Image (e.g. nginx:alpine)", "")
+		svc.Image = ask(sc, "  Pre-built image name (e.g. nginx:alpine, postgres:17)", "")
 	}
 
 	// Ports
@@ -203,7 +262,17 @@ func buildService(sc *bufio.Scanner, name string) (project.Service, []string) {
 			fmt.Printf("  Invalid port %q: %v\n", s, err)
 			continue
 		}
-		svc.Ports = append(svc.Ports, port)
+		// Deduplicate — skip if already added.
+		dup := false
+		for _, existing := range svc.Ports {
+			if existing.HostPort == port.HostPort && existing.ContainerPort == port.ContainerPort {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			svc.Ports = append(svc.Ports, port)
+		}
 	}
 
 	// Environment variables
@@ -251,48 +320,186 @@ func buildService(sc *bufio.Scanner, name string) (project.Service, []string) {
 	return svc, namedVols
 }
 
-// ── blank template ────────────────────────────────────────────────────────────
+// ── auto-detection helpers ────────────────────────────────────────────────────
 
-func blankTemplate(cwd string) *project.Project {
-	name := filepath.Base(cwd)
-	return &project.Project{
-		Name:        name,
-		Root:        cwd,
-		Environment: "development",
-		Services: []project.Service{
-			{
-				Name:  "api",
-				Image: "nginx:alpine",
-				Ports: []project.Port{{HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
-			},
-			{
-				Name:  "db",
-				Image: "postgres:17",
-				Environment: map[string]string{
-					"POSTGRES_USER":     "postgres",
-					"POSTGRES_PASSWORD": "postgres",
-					"POSTGRES_DB":       name,
-				},
-				Volumes: []project.VolumeMount{
-					{Name: "pgdata", MountPath: "/var/lib/postgresql/data"},
-				},
-				Restart: project.RestartUnlessStopped,
-			},
-		},
-		Volumes: []project.Volume{{Name: "pgdata"}},
+// tryReadDotEnv reads .env from cwd; returns empty map on any error.
+func tryReadDotEnv(cwd string) (map[string]string, error) {
+	path := filepath.Join(cwd, ".env")
+	if _, err := os.Stat(path); err != nil {
+		return map[string]string{}, nil
 	}
+	return project.ParseDotEnv(path)
+}
+
+// detectPostgres returns any env-var rewrites (localhost:5432 → db:5432) and
+// whether postgres was detected in the given env map.
+func detectPostgres(env map[string]string) (map[string]string, bool) {
+	rewrites := map[string]string{}
+	found := false
+	for k, v := range env {
+		rewritten := strings.ReplaceAll(v, "localhost:5432", "db:5432")
+		rewritten = strings.ReplaceAll(rewritten, "127.0.0.1:5432", "db:5432")
+		if rewritten != v {
+			rewrites[k] = rewritten
+			found = true
+			continue
+		}
+		// Also catch bare POSTGRES_HOST=localhost.
+		if isPostgresHostKey(k) && (v == "localhost" || v == "127.0.0.1") {
+			rewrites[k] = "db"
+			found = true
+		}
+	}
+	return rewrites, found
+}
+
+// detectRedis returns any env-var rewrites (localhost:6379 → redis:6379) and
+// whether redis was detected.
+func detectRedis(env map[string]string) (map[string]string, bool) {
+	rewrites := map[string]string{}
+	found := false
+	for k, v := range env {
+		rewritten := strings.ReplaceAll(v, "localhost:6379", "redis:6379")
+		rewritten = strings.ReplaceAll(rewritten, "127.0.0.1:6379", "redis:6379")
+		if rewritten != v {
+			rewrites[k] = rewritten
+			found = true
+			continue
+		}
+		if isRedisHostKey(k) && (v == "localhost" || v == "127.0.0.1") {
+			rewrites[k] = "redis"
+			found = true
+		}
+	}
+	return rewrites, found
+}
+
+// detectAddons inspects env vars and returns addon services to add plus env-var
+// rewrites for the api service. existing is the current list of services (so we
+// don't add duplicates).
+func detectAddons(env map[string]string, existing []project.Service) (addons []project.Service, rewrites map[string]string) {
+	rewrites = make(map[string]string)
+
+	pgRewrites, hasPostgres := detectPostgres(env)
+	if hasPostgres && !hasServiceNamed(existing, "db") {
+		addons = append(addons, postgresAddon(""))
+		for k, v := range pgRewrites {
+			rewrites[k] = v
+		}
+	}
+
+	redisRewrites, hasRedis := detectRedis(env)
+	if hasRedis && !hasServiceNamed(existing, "redis") {
+		addons = append(addons, redisAddon())
+		for k, v := range redisRewrites {
+			rewrites[k] = v
+		}
+	}
+
+	return
+}
+
+func isPostgresHostKey(k string) bool {
+	k = strings.ToUpper(k)
+	return strings.Contains(k, "POSTGRES") && (strings.HasSuffix(k, "_HOST") || strings.HasSuffix(k, "_SERVER"))
+}
+
+func isRedisHostKey(k string) bool {
+	k = strings.ToUpper(k)
+	return strings.Contains(k, "REDIS") && (strings.HasSuffix(k, "_HOST") || strings.HasSuffix(k, "_SERVER"))
+}
+
+func addonLabel(svc project.Service) string {
+	switch svc.Name {
+	case "db":
+		return "postgres"
+	case "redis":
+		return "redis"
+	default:
+		return svc.Image
+	}
+}
+
+// rewriteServiceEnvs rewrites localhost:<port> → <serviceName>:<port> in all
+// existing services' env maps (used after interactively adding an addon).
+func rewriteServiceEnvs(p *project.Project, port int, serviceName string) {
+	portMap := map[int]string{port: serviceName}
+	for i := range p.Services {
+		if p.Services[i].Name == serviceName {
+			continue
+		}
+		for k, v := range p.Services[i].Environment {
+			p.Services[i].Environment[k] = rewriteValue(v, portMap)
+		}
+	}
+}
+
+// ── project detection ─────────────────────────────────────────────────────────
+
+func detectAPIService(cwd string) project.Service {
+	hasDockerfile := fileAt(cwd, "Dockerfile") || fileAt(cwd, "dockerfile")
+
+	type stackDef struct {
+		marker, language string
+		port             int
+	}
+	stacks := []stackDef{
+		{"go.mod", "go", 8080},
+		{"package.json", "node", 3000},
+		{"requirements.txt", "python", 8000},
+		{"pyproject.toml", "python", 8000},
+		{"Gemfile", "ruby", 3000},
+		{"Cargo.toml", "rust", 8080},
+	}
+
+	for _, s := range stacks {
+		if fileAt(cwd, s.marker) {
+			svc := project.Service{
+				Name:     "api",
+				Language: s.language,
+				Ports:    []project.Port{{HostPort: s.port, ContainerPort: s.port, Protocol: "tcp"}},
+			}
+			if hasDockerfile {
+				svc.BuildPath = "."
+			}
+			return svc
+		}
+	}
+
+	if hasDockerfile {
+		return project.Service{
+			Name:      "api",
+			BuildPath: ".",
+			Ports:     []project.Port{{HostPort: 8080, ContainerPort: 8080, Protocol: "tcp"}},
+		}
+	}
+
+	return project.Service{
+		Name:  "api",
+		Image: "nginx:alpine",
+		Ports: []project.Port{{HostPort: 8080, ContainerPort: 80, Protocol: "tcp"}},
+	}
+}
+
+func fileAt(dir, name string) bool {
+	_, err := os.Stat(filepath.Join(dir, name))
+	return err == nil
 }
 
 // ── addon presets ─────────────────────────────────────────────────────────────
 
 func postgresAddon(projectName string) project.Service {
+	dbName := projectName
+	if dbName == "" {
+		dbName = "app"
+	}
 	return project.Service{
 		Name:  "db",
 		Image: "postgres:17",
 		Environment: map[string]string{
 			"POSTGRES_USER":     "postgres",
 			"POSTGRES_PASSWORD": "postgres",
-			"POSTGRES_DB":       projectName,
+			"POSTGRES_DB":       dbName,
 		},
 		Ports: []project.Port{{HostPort: 5432, ContainerPort: 5432, Protocol: "tcp"}},
 		Volumes: []project.VolumeMount{
@@ -350,6 +557,24 @@ func askBool(sc *bufio.Scanner, prompt string, defaultYes bool) bool {
 func hasImage(p *project.Project, imageSubstring string) bool {
 	for _, svc := range p.Services {
 		if strings.Contains(strings.ToLower(svc.Image), imageSubstring) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasServiceNamed(services []project.Service, name string) bool {
+	for _, s := range services {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVolume(p *project.Project, name string) bool {
+	for _, v := range p.Volumes {
+		if v.Name == name {
 			return true
 		}
 	}

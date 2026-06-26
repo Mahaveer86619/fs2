@@ -20,22 +20,24 @@ var logsCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-
-		rt, cleanup, err := newRuntime()
+		cwd, _ := os.Getwd()
+		composePath, err := writeComposeFile(p)
 		if err != nil {
 			return err
-		}
-		defer cleanup()
-
-		service := ""
-		if len(args) > 0 {
-			service = args[0]
 		}
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 
-		if err := rt.Logs(ctx, p, service, logsFollow); err != nil && ctx.Err() == nil {
+		composeArgs := []string{"logs"}
+		if logsFollow {
+			composeArgs = append(composeArgs, "-f")
+		}
+		if len(args) > 0 {
+			composeArgs = append(composeArgs, args...)
+		}
+
+		if err := runCompose(ctx, composePath, cwd, composeArgs...); err != nil && ctx.Err() == nil {
 			return err
 		}
 		return nil

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -25,7 +26,8 @@ var doctorCmd = &cobra.Command{
 		} else {
 			defer cleanup()
 			if err := rt.Ping(context.Background()); err != nil {
-				fmt.Printf("ERROR — %v\n", err)
+				fmt.Println("NOT RUNNING")
+				fmt.Printf("              %s\n", dockerHint(err))
 				allOK = false
 			} else {
 				fmt.Println("OK")
@@ -33,11 +35,11 @@ var doctorCmd = &cobra.Command{
 		}
 
 		// ── fs2.yaml ───────────────────────────────────────────────────────
-		fmt.Print("fs2.yaml ... ")
+		fmt.Print("fs2.yaml      ... ")
 		cwd, _ := os.Getwd()
-		cfgPath := filepath.Join(cwd, configFile)
-		if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-			fmt.Println("NOT FOUND (run 'fs2 init' to create one)")
+		if _, err := os.Stat(filepath.Join(cwd, configFile)); os.IsNotExist(err) {
+			fmt.Println("NOT FOUND")
+			fmt.Println("              Run 'fs2 init' to create one.")
 			allOK = false
 		} else {
 			p, err := loadProject()
@@ -55,4 +57,24 @@ var doctorCmd = &cobra.Command{
 		fmt.Println("\nAll checks passed.")
 		return nil
 	},
+}
+
+// dockerHint converts a raw Docker connection error into a one-line human hint.
+func dockerHint(err error) string {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "The system cannot find the file specified"),
+		strings.Contains(msg, "No such file or directory"):
+		return "Docker Desktop is not running — start it and try again."
+	case strings.Contains(msg, "elevated privileges"):
+		return "Permission denied — run Docker Desktop as Administrator, or add your user to the 'docker-users' group."
+	case strings.Contains(msg, "permission denied"):
+		return "Permission denied — try: sudo usermod -aG docker $USER  (then log out and back in)."
+	case strings.Contains(msg, "connection refused"), strings.Contains(msg, "cannot connect"):
+		return "Connection refused — check that Docker is started and healthy."
+	case strings.Contains(msg, "timeout"):
+		return "Connection timed out — Docker may be starting up, wait a moment and retry."
+	default:
+		return msg
+	}
 }

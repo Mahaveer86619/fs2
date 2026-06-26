@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 )
@@ -16,15 +17,14 @@ var stopCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-
-		rt, cleanup, err := newRuntime()
+		cwd, _ := os.Getwd()
+		composePath, err := writeComposeFile(p)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
 
 		fmt.Printf("Stopping project %q...\n", p.Name)
-		if err := rt.Stop(context.Background(), p); err != nil {
+		if err := runCompose(context.Background(), composePath, cwd, "stop"); err != nil {
 			return fmt.Errorf("stop: %w", err)
 		}
 
