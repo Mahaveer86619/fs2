@@ -286,6 +286,13 @@ func toService(name string, rs rawService, root string) (Service, error) {
 
 // ── string parsers ────────────────────────────────────────────────────────────
 
+// ParsePort is the exported form of parsePort, for use by packages that
+// build Port values from user input (e.g. the interactive init wizard).
+func ParsePort(s string) (Port, error) { return parsePort(s) }
+
+// ParseVolumeMount is the exported form of parseVolumeMount.
+func ParseVolumeMount(s string) (VolumeMount, error) { return parseVolumeMount(s) }
+
 // parsePort parses "8080:8080" or "8080:8080/udp".
 func parsePort(s string) (Port, error) {
 	proto := "tcp"

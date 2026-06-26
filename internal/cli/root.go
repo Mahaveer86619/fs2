@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -17,14 +18,12 @@ var rootCmd = &cobra.Command{
 }
 
 // Execute is the single entry point called by cmd/fs2/main.go.
-// SilenceErrors + SilenceUsage prevent cobra from printing its own error text so
-// we control the output: unknown or mistyped commands fall through to Help().
 func Execute() {
 	rootCmd.SilenceErrors = true
 	rootCmd.SilenceUsage = true
 
 	if err := rootCmd.Execute(); err != nil {
-		_ = rootCmd.Help()
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }

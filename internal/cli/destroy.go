@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -17,9 +19,13 @@ var destroyCmd = &cobra.Command{
 	Short: "Tear down all project resources",
 	Long:  "Stop and remove every container, network, and volume created for the current project. This is irreversible.",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		cwd, _ := os.Getwd()
+
+		// Try to load the project normally first.
 		p, err := loadProject()
 		if err != nil {
-			return err
+			// fs2.yaml missing — fall back to project-name-only destroy.
+			return destroyByName(cwd, destroyYes)
 		}
 
 		if !destroyYes {
@@ -33,20 +39,46 @@ var destroyCmd = &cobra.Command{
 			}
 		}
 
-		rt, cleanup, err := newRuntime()
+		composePath, err := writeComposeFile(p)
 		if err != nil {
 			return err
 		}
-		defer cleanup()
 
 		fmt.Printf("Destroying project %q...\n", p.Name)
-		if err := rt.Down(context.Background(), p); err != nil {
+		if err := runCompose(context.Background(), composePath, cwd, "down", "-v"); err != nil {
 			return fmt.Errorf("destroy: %w", err)
 		}
 
 		fmt.Printf("Project %q destroyed.\n", p.Name)
 		return nil
 	},
+}
+
+// destroyByName tears down containers for the current directory's project name
+// without needing fs2.yaml. Docker Compose tracks state via labels on the
+// containers themselves, so -p <name> is enough.
+func destroyByName(cwd string, yes bool) error {
+	projectName := filepath.Base(cwd)
+
+	if !yes {
+		fmt.Printf("fs2.yaml not found. Attempt to destroy project %q by name? [y/N]: ", projectName)
+		sc := bufio.NewScanner(os.Stdin)
+		sc.Scan()
+		if strings.ToLower(strings.TrimSpace(sc.Text())) != "y" {
+			fmt.Println("Aborted.")
+			return nil
+		}
+	}
+
+	fmt.Printf("Destroying project %q (no fs2.yaml — using project name only)...\n", projectName)
+	c := exec.CommandContext(context.Background(), "docker", "compose", "-p", projectName, "down", "-v")
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	if err := c.Run(); err != nil {
+		return fmt.Errorf("destroy: %w", err)
+	}
+	fmt.Printf("Project %q destroyed.\n", projectName)
+	return nil
 }
 
 func init() {
